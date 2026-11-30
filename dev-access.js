@@ -8,6 +8,7 @@
   const SESSION_KEY = "ml3d-dev-access-session";
   const encoder = new TextEncoder();
   const USAGE_HEARTBEAT_MS = 30000;
+  const API_TIMEOUT_MS = 8000;
   let usageTrackerStarted = false;
 
   function bytesToBase64Url(bytes) {
@@ -114,14 +115,25 @@
   }
 
   async function api(config, path, options = {}) {
-    const response = await fetch(config.apiBase.replace(/\/$/, "") + path, {
-      ...options,
-      headers: {
-        "Content-Type": "application/json",
-        ...(options.headers || {})
-      },
-      cache: "no-store"
-    });
+    let response;
+    try {
+      response = await fetch(config.apiBase.replace(/\/$/, "") + path, {
+        ...options,
+        headers: {
+          "Content-Type": "application/json",
+          ...(options.headers || {})
+        },
+        cache: "no-store",
+        /* Si la red no llega al worker (p. ej. bloqueos de IP de Cloudflare),
+           fetch puede quedarse colgado sin error y la pantalla, negra. */
+        signal: AbortSignal.timeout(API_TIMEOUT_MS)
+      });
+    } catch (cause) {
+      const error = new Error("No se puede conectar con el servidor de acceso. Comprueba la conexión; se reintenta solo.");
+      error.network = true;
+      error.cause = cause;
+      throw error;
+    }
     const data = await response.json().catch(() => ({}));
     if (!response.ok) {
       const error = new Error(data.error || data.reason || `Error del servidor (${response.status})`);
@@ -304,6 +316,9 @@
     const checkButton = overlay.querySelector(".ml3d-access-check");
     const moreButton = overlay.querySelector(".ml3d-access-more");
     let timer = null;
+    /* El formulario sale solo si el servidor dice que no conoce el dispositivo. */
+    form.hidden = true;
+    message.textContent = "Comprobando acceso…";
 
     const showDefaultForm = () => {
       form.hidden = false;
@@ -313,7 +328,10 @@
       message.textContent = "Esto es un cartucho promocional y requiere una autorización para su uso. Introduzca nombre para solicitar autorización de uso.";
     };
 
+    let checking = false;
     const check = async () => {
+      if (checking) return false;
+      checking = true;
       try {
         const result = await verify(config, identity);
         if (result.approved) {
@@ -343,6 +361,14 @@
       } catch (error) {
         message.textContent = error.message;
         message.classList.add("ml3d-access-error");
+        /* Sin red no se sabe si el dispositivo ya está aprobado: no pedir nombre. */
+        if (error.network) {
+          form.hidden = true;
+          pending.hidden = true;
+          moreUses.hidden = true;
+        }
+      } finally {
+        checking = false;
       }
       return false;
     };
